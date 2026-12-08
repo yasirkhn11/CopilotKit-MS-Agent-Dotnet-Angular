@@ -2,9 +2,12 @@ import { type Page } from 'playwright';
 import { SELECTORS } from '../config/selectors.config';
 import { consoleMark, fatalConsoleError } from './console-capture';
 import { dismissAlertOverlay, installAlertOverlay } from './overlays/alert-dialog';
-import { beat, humanClick, humanGlide, idleNudge, sleep } from './overlays/cursor';
-import { chance, humanType, pause } from './overlays/human';
+import { beat, humanClick, humanGlide, idleDrift, sleep } from './overlays/cursor';
+import { chance, humanType, pause, planTypo } from './overlays/human';
 import { TIMEOUTS } from './timeouts';
+import { checkExpectUi } from './expect-ui';
+import { RUN_ERROR_QUIET_MS, RUN_QUIET_MS, endedSince, startRunWatch } from './run-watch';
+import { SURFACE_SELECTOR, checkpoint, probeText } from './timeline';
 import {
   type ActionContext,
   type DemoCheck,
@@ -29,6 +32,15 @@ export class AgentSilentError extends Error {
     this.name = 'AgentSilentError';
   }
 }
+
+/**
+ * How long a reply may sit unchanged while the chat still says it is running before it counts as
+ * finished anyway (a run flag that never clears). Always inside the stream cap (replyStreamMs).
+ */
+const BUSY_GRACE_MS = 20_000;
+
+/** How long the chat may sit idle after its run flag cleared, with nothing rendered, before the run counts as ended empty. */
+const RUN_ENDED_EMPTY_MS = 10_000;
 
 /** What `waitForAgentResponseCompletion` observed, for handlers that check. */
 export interface ReplyObservation {
@@ -56,6 +68,8 @@ export interface ReplyWaitOptions {
   startTimeoutMs?: number;
   /** How long to allow the reply to stream once it has started. */
   streamTimeoutMs?: number;
+  /** After the agent run ended (run-watch.ts): how long the screen may stay still before giving up. */
+  quietMs?: number;
 }
 
 /**
@@ -93,23 +107,55 @@ export async function waitForAgentResponseCompletion(
 ): Promise<ReplyObservation> {
   const startTimeoutMs = opts.startTimeoutMs ?? TIMEOUTS.replyStartMs;
   const streamTimeoutMs = opts.streamTimeoutMs ?? TIMEOUTS.replyStreamMs;
+  const quietMs = opts.quietMs ?? TIMEOUTS.runQuietMs ?? RUN_QUIET_MS;
+  void startRunWatch(page);
   console.log(`   ⏳ Actively detecting AI agent response start & streaming progress...`);
 
   // Step 1: Wait until a new assistant message starts receiving content
   let hasStarted = false;
   const startTime = Date.now();
-  const baseCount = initialMessageCount ?? 0;
+  // Only this turn's errors count: an earlier cancelled fetch or failed turn
+  // would otherwise end the wait before it starts.
   const consoleSince = consoleMark(page);
+  const baseCount = initialMessageCount ?? 0;
   const observed: ReplyObservation = { startedAfterMs: 0, chars: 0, streamTimedOut: false };
+  // A reply can be only a generative-UI card or frame, with no assistant text (some
+  // frameworks' generative-UI pages): waiting for text alone sat out the whole start window on a
+  // card that was already on screen. Surfaces/frames present before the prompt don't count.
+  const uiBase = await page
+    .evaluate((surfaceSel) => document.querySelectorAll(surfaceSel).length + document.querySelectorAll('iframe').length, SURFACE_SELECTOR)
+    .catch(() => 0);
 
+  let sawBusy = false;
+  let idleSince = 0;
+  // Run watcher: the prompt was sent just before this call, so its run may have started a moment
+  // earlier. A run that has ended while the screen stays still means no reply is coming.
+  const runSince = startTime - 5000;
+  let startSig = '';
+  let startSigAt = Date.now();
   while (Date.now() - startTime < startTimeoutMs) {
     const status = await page
-      .evaluate(({ bCount, sel }) => {
+      .evaluate(({ bCount, sel, surfaceSel, uiBase }) => {
+        // Inline only: a named helper here becomes __name(...) under tsx and throws in the page.
+        const ui = Array.from(document.querySelectorAll(`${surfaceSel}, iframe`)).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 40 && r.height > 20 && getComputedStyle(el).visibility !== 'hidden';
+        });
+        if (ui.length > uiBase) return { started: true, len: 0 };
+        const busy =
+          !!document.querySelector('[data-copilot-running="true"]') ||
+          Array.from(
+            document.querySelectorAll('[data-testid="copilot-loading-cursor"], [aria-busy="true"], [role="progressbar"]'),
+          ).some((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+          });
         const msgs = document.querySelectorAll(sel);
-        if (msgs.length === 0) return { started: false, len: 0 };
+        const sig = `${(document.body?.innerText || '').length}/${document.querySelectorAll(surfaceSel).length}/${document.querySelectorAll('iframe').length}`;
+        if (msgs.length === 0) return { started: false, len: 0, busy, sig };
         // If initialMessageCount was given, ensure we are looking at a new message
         if (bCount > 0 && msgs.length <= bCount) {
-          return { started: false, len: 0 };
+          return { started: false, len: 0, busy, sig };
         }
         // Scan back for the newest message that actually has text. Some pages
         // render an empty trailing node after the real reply -- reading the last
@@ -120,9 +166,9 @@ export async function waitForAgentResponseCompletion(
           const t = (msgs[i].textContent || '').trim();
           if (t) { txt = t; break; }
         }
-        return { started: txt.length > 2, len: txt.length };
-      }, { bCount: baseCount, sel: messageSelector })
-      .catch(() => ({ started: false, len: 0 }));
+        return { started: txt.length > 2, len: txt.length, busy, sig };
+      }, { bCount: baseCount, sel: messageSelector, surfaceSel: SURFACE_SELECTOR, uiBase })
+      .catch(() => ({ started: false, len: 0, busy: false, sig: '' }));
 
     if (status.started) {
       hasStarted = true;
@@ -141,6 +187,38 @@ export async function waitForAgentResponseCompletion(
         `Agent run failed before any reply text appeared (${Math.round((Date.now() - startTime) / 1000)}s in): ${fatal}`,
       );
     }
+    // The network says the run is over (RUN_FINISHED / RUN_ERROR / the stream closed) and the
+    // screen has not changed for quietMs: nothing is coming. An interrupt or a late card changes
+    // the screen inside that window and keeps the wait going.
+    const sig = (status as { sig?: string }).sig ?? '';
+    if (sig !== startSig) { startSig = sig; startSigAt = Date.now(); }
+    const ended = endedSince(page, runSince);
+    if (ended) {
+      const q = ended.kind === 'error' ? Math.min(quietMs, RUN_ERROR_QUIET_MS) : quietMs;
+      if (Date.now() - Math.max(startSigAt, ended.at) >= q) {
+        const secs = Math.round((Date.now() - startTime) / 1000);
+        if (ended.kind === 'error') {
+          throw new AgentSilentError(`The agent run failed with no reply on screen (${secs}s in): ${ended.message ?? 'RUN_ERROR'}`);
+        }
+        throw new AgentSilentError(
+          `The agent run finished with nothing rendered (${secs}s in): no assistant message or UI appeared within ${Math.round(q / 1000)}s of the run ending.`,
+        );
+      }
+    }
+    // The chat said it was running and has stopped, with nothing on screen: the run ended empty.
+    // Waiting out the rest of the start window only froze the clip (Surfaces/Theming pages,
+    // 108-118 s of still screen). Pages without a run flag keep the full window.
+    if (status.busy) { sawBusy = true; idleSince = 0; }
+    else if (sawBusy) {
+      if (!idleSince) idleSince = Date.now();
+      else if (Date.now() - idleSince >= RUN_ENDED_EMPTY_MS) {
+        throw new AgentSilentError(
+          `The run ended with no reply (${Math.round((Date.now() - startTime) / 1000)}s in): the chat stopped running and no assistant message or UI appeared.`,
+        );
+      }
+    }
+    // Waiting for the first token: the hand is not frozen either.
+    await idleDrift(page);
     await sleep(300);
   }
 
@@ -148,52 +226,91 @@ export async function waitForAgentResponseCompletion(
   if (hasStarted) {
     console.log(`   🌊 AI agent is streaming response tokens...`);
     let previousText = '';
+    let previousSignature = '';
     let stableCount = 0;
+    let stableSince = Date.now();
     let settled = false;
     let polls = 0;
     const streamStart = Date.now();
+    let runGaveUp = false;
 
     while (Date.now() - streamStart < streamTimeoutMs) {
       // A reader's hand is not still for twenty seconds. Every second or so,
       // a small drift — biased downward, following the text as it arrives.
-      if (++polls % 3 === 0 && chance(0.7)) {
-        await idleNudge(page, 4);
-      }
-      const currentText = await page
-        .evaluate((sel) => {
+      // Idle stream, so a long or short wait never shifts the take's other moves.
+      ++polls;
+      await idleDrift(page, 4);
+      // The compared value is the reply text plus what else the turn renders: the number of
+      // assistant messages, generative-UI surfaces and frames, and how much they show. A reply
+      // whose text sat still while a tool built its UI ("Building quicksort visualiser...",
+      // LANGGRAPH-react-36-OpenGenerativeUI) used to count as finished and the clip
+      // ended on the spinner. `busy` is the chat saying the run is still going.
+      const snap = await page
+        .evaluate(({ sel, surfaceSel }) => {
           const msgs = document.querySelectorAll(sel);
-          if (msgs.length === 0) return '';
+          let text = '';
           for (let i = msgs.length - 1; i >= 0; i--) {
             const t = (msgs[i].textContent || '').trim();
-            if (t) return `${msgs.length}:${t}`;
+            if (t) { text = `${msgs.length}:${t}`; break; }
           }
-          return '';
-        }, messageSelector)
-        .catch(() => '');
+          const surfaces = Array.from(document.querySelectorAll(surfaceSel));
+          const surfaceText = surfaces.reduce((n, el) => n + ((el as HTMLElement).innerText || '').length, 0);
+          const frames = document.querySelectorAll('iframe').length;
+          // Inline callbacks only: a named helper here becomes __name(...) under tsx and throws in the page.
+          const busy =
+            !!document.querySelector('[data-copilot-running="true"]') ||
+            Array.from(
+              document.querySelectorAll('[data-testid="copilot-loading-cursor"], [aria-busy="true"], [role="progressbar"]'),
+            ).some((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+            });
+          return { text, ui: `${surfaces.length}/${surfaceText}/${frames}`, busy };
+        }, { sel: messageSelector, surfaceSel: SURFACE_SELECTOR })
+        .catch(() => ({ text: '', ui: '', busy: false }));
+      const currentText = snap.text;
+      const signature = `${snap.ui}|${currentText}`;
 
       // The count is part of the compared value, so a new message arriving
       // restarts the stability window instead of looking like "no change".
-      if (currentText.length > 0 && currentText === previousText) {
+      // A card-only reply has no text; its surface/frame signature is what must hold still.
+      const hasContent = currentText.length > 0 || /^[1-9]|\/[1-9]/.test(snap.ui);
+      if (hasContent && signature === previousSignature) {
         stableCount++;
-        // If text is stable for 4 consecutive checks (1.6s), streaming has finished
-        if (stableCount >= 4) {
+        // Stable for 4 consecutive checks (1.6s) and the chat no longer running: finished. A run
+        // flag that never clears (seen on broken agents) is not waited out forever: after
+        // BUSY_GRACE_MS of nothing changing the reply counts as finished anyway.
+        if (stableCount >= 4 && (!snap.busy || Date.now() - stableSince >= BUSY_GRACE_MS)) {
           observed.chars = currentText.length;
           settled = true;
+          await checkExpectUi(page, 'reply');
           console.log(
-            `   ✅ AI agent response completed (${currentText.length} characters).`,
+            `   ✅ AI agent response completed (${currentText.length} characters${snap.busy ? ', run flag still set' : ''}).`,
           );
           break;
         }
       } else {
         stableCount = 0;
+        stableSince = Date.now();
+        previousSignature = signature;
         previousText = currentText;
+      }
+      // The run is over and the screen has not changed for quietMs (a busy flag that never clears,
+      // a text-less turn): stop waiting. Not marked settled: the reply checkpoint judges what shows.
+      const ended = endedSince(page, startTime - 5000);
+      if (ended && Date.now() - Math.max(stableSince, ended.at) >= quietMs) {
+        observed.chars = currentText.length;
+        runGaveUp = true;
+        break;
       }
       await sleep(400);
     }
 
     // The cap ran out with text still changing. That used to fall through
     // silently and count as complete; now the caller is told.
-    if (!settled) {
+    if (!settled && runGaveUp) {
+      console.warn(`   ⚠️ The agent run ended and the screen stayed still for ${Math.round(quietMs / 1000)}s; the take continues.`);
+    } else if (!settled) {
       observed.streamTimedOut = true;
       observed.chars = previousText.length;
       console.warn(
@@ -291,7 +408,7 @@ export async function sendPrompt(
   const inputBox = await inputLocator.boundingBox();
   if (inputBox) {
     await humanGlide(page, inputBox.x + 80, inputBox.y + inputBox.height / 2, 18);
-    await humanClick(page);
+    await humanClick(page, { log: false });
   } else {
     await inputLocator.click();
   }
@@ -332,11 +449,28 @@ export async function sendPrompt(
     // recovering from a swallowed submit, and is typed quickly rather than
     // performed a second time.
     if (attempt === 1) {
-      await humanType(page, prompt, { charDelayMs: 58 });
+      // Sometimes one slip, corrected at once (planTypo: ~1 in 3 prompts, seeded).
+      const typo = planTypo(prompt);
+      await humanType(page, prompt, {
+        charDelayMs: 95, // slower, like a person
+        typo,
+      });
     } else {
       await page.keyboard.type(prompt, { delay: 12 });
     }
     await pause(300);
+
+    // What is sent must be the prompt exactly. If the correction went wrong
+    // (or anything else changed the text), clear it and type it again plainly.
+    {
+      const val = await inputLocator.inputValue().catch(() => null);
+      if (val !== null && val.trim() && val !== prompt) {
+        console.warn(`   ⚠️ Composer holds "${val.slice(0, 60)}", not the prompt: retyping without slips.`);
+        await inputLocator.fill('').catch(() => {});
+        await page.keyboard.type(prompt, { delay: 12 });
+        await sleep(200);
+      }
+    }
 
     // React owns the value once hydrated; if it wiped what we typed, put it back.
     const typedVal = await inputLocator.inputValue().catch(() => prompt);
@@ -373,7 +507,7 @@ export async function sendPrompt(
       const btnBox = await submitBtn.boundingBox();
       if (btnBox) {
         await humanGlide(page, btnBox.x + btnBox.width / 2, btnBox.y + btnBox.height / 2, 16);
-        await humanClick(page);
+        await humanClick(page, { log: false });
       } else {
         await submitBtn.click();
       }
@@ -539,6 +673,7 @@ export const runStandardAction: PageActionHandler = async (
       .waitFor({ state: 'visible', timeout: demo.render.timeoutMs ?? 20000 })
       .then(() => true)
       .catch(() => false);
+    void checkpoint('render', `rendered: ${demo.render.selector}`, () => rendered && probeText(el));
     if (rendered) {
       await glideToElement(page, demo.render.selector, { last: demo.render.last, beatMs: demo.render.beatMs ?? 2000, label: 'Rendered' });
     } else if (demo.render.required) {
@@ -575,6 +710,7 @@ export const runStandardAction: PageActionHandler = async (
     if (!rendered && demo.render?.required) return { startedAfterMs: 0, chars: 0, streamTimedOut: false };
     throw e;
   });
+  void checkpoint('reply', 'agent reply rendered', () => probeText(page.locator(DEFAULT_ASSISTANT_MESSAGE_SELECTOR).last()));
   if (reply.streamTimedOut) {
     ctx.warn(`Reply still streaming after ${Math.round(ctx.timeouts.replyStreamMs / 1000)}s; the clip may end mid-answer.`);
   }

@@ -11,7 +11,7 @@ import { type Page } from 'playwright';
  *
  * The capture was always the useful half, and it is invisible: it runs in Node
  * via `page.on('console')`, never touches the page, and gives the run log and
- * the Notepad note the exact error text. A tester reads the console and writes
+ * the error log the exact error text. A tester reads the console and writes
  * down what it said; this is the same thing, minus the theatre.
  *
  * Node-side rather than a hook injected into the page, because an injected hook
@@ -32,10 +32,12 @@ export interface ConsoleCapture {
   stop: () => void;
 }
 
-// React's minified hydration-mismatch codes (418, 423, 425) are the same
-// "Hydration failed" noise in production builds; a dev route shows the text.
+// Hydration mismatches are NOT ignored: a demo that renders differently on
+// the server is a real defect, and filtering it hid one (suppressHydrationWarning
+// on a route plus this list). They are console errors, so they are reported
+// as warnings on the take, not failures.
 const IGNORED =
-  /favicon\.ico|reo\.dev|analytics|webpack-hmr|\.map\b|Hydration failed|server rendered text|Minified React error #4(18|23|25)\b|Download the React DevTools/i;
+  /favicon\.ico|reo\.dev|analytics|webpack-hmr|\.map\b|Download the React DevTools/i;
 
 function shorten(text: string, max = 260): string {
   const flat = text.replace(/\s+/g, ' ').trim();
@@ -110,10 +112,10 @@ const ACTIVE = new WeakMap<Page, ConsoleEntry[]>();
  * not proof and the wait continues.
  *
  * The network rule covers only the run request itself: a POST to the runtime
- * root (single-endpoint mode) or to `.../agent/<id>/...`. An inspector or
- * thread-list GET is not the run, and `ERR_ABORTED` is the browser cancelling a
- * request it no longer wants, not a failure -- matching either (the chat aborts
- * `/api/copilotkit/inspector-metadata` on every page) killed healthy turns 0s in.
+ * root (single-endpoint mode) or to `.../agent/<id>/...`. A thread-list or
+ * inspector GET is not the run, and `ERR_ABORTED` is the browser cancelling a
+ * request it no longer wants (`useThreads` refetching when its options change),
+ * not a failure -- matching either failed healthy threads/learning pages.
  */
 const FATAL = /agent_run_failed|RUN_ERROR|insufficient_quota|no credits|invalid_api_key|Incorrect API key|^POST \S*\/api\/copilotkit[\w-]*(?:\/agent\/\S+|\/?) net::ERR_(?!ABORTED)/i;
 

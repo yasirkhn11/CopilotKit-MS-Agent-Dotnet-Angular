@@ -1,8 +1,38 @@
 import { type Page } from 'playwright';
 import { PROJECT, demoUrlFor, docUrlFor } from '../config/project.config';
+import { type ServiceDefinition } from './cli/service';
 import { type IdeTabConfig } from './ide/generator';
+import { type ExpectUi } from './expect-ui';
 
-export { type IdeTabConfig };
+export { type IdeTabConfig, type ExpectUi };
+
+/**
+ * A dev server this page's demo needs, and which the recording shows starting.
+ *
+ * When present, the engine boots it before filming, replays its boot in a
+ * terminal window between the IDE and the demo, points the demo at
+ * `originUrl`, and kills it afterwards. The terminal segment is therefore the
+ * actual process serving the app in the next segment.
+ */
+export interface PageDevServer extends ServiceDefinition {
+  /** Where the demo is reached once this is up, e.g. `http://localhost:3101`. */
+  originUrl: string;
+
+  /**
+   * Path to open on that origin. Defaults to `/`.
+   *
+   * A scaffolded starter is a different application from this repo's frontend —
+   * it has its own routes and none of this project's `demoSuffix` convention —
+   * so its URL is built from the origin and this, not from `route`.
+   */
+  demoPath?: string;
+
+  /** Terminal title-bar text. Defaults to the command line. */
+  title?: string;
+
+  /** Pacing for the boot replay. A cold compile is mostly waiting. */
+  render?: { maxGapSec?: number; speed?: number };
+}
 
 /**
  * What an adaptation writes in `config/pages.config.ts`.
@@ -20,6 +50,16 @@ export interface PageDefinition {
 
   /** Video filename stem: `<videoPrefix>-<NN>-<videoName>.webm`. */
   videoName: string;
+
+  /**
+   * Replaces the derived `<NN>-<videoName>` stem with this, after the prefix.
+   *
+   * For pages that belong to a numbered *set* rather than to the doc-nav order —
+   * the per-package-manager videos, where the three files of one manager's set
+   * need to sort together and be readable as a set. Leave unset everywhere else,
+   * so nav order keeps naming the files.
+   */
+  videoFile?: string;
 
   /** Appended to `PROJECT.docBaseUrl`. Query strings are fine. */
   docPath: string;
@@ -46,6 +86,57 @@ export interface PageDefinition {
   /** Reading pause after the reply finishes streaming. */
   waitAfterPromptMs?: number;
 
+  /**
+   * Boot a dev server for this page, and show it booting.
+   *
+   * Omit for pages that run against the repo's own frontend — which is all of
+   * them, apart from the package-manager matrix, where each scaffold is its own
+   * app on its own port.
+   */
+  devServer?: PageDevServer;
+
+  /**
+   * This page's `ideFile` does not exist until the CLI pipeline has run.
+   *
+   * The doctor must not fail on a matrix page before the scaffold has been
+   * created and distributed — the files genuinely are not there yet — but it
+   * still says so, because a missing file at record time is a real problem.
+   */
+  generated?: boolean;
+
+  /**
+   * Only record the doc page -- no IDE, no demo. For a doc section that is
+   * an empty stub: there is no source worth showing and no route to drive,
+   * and the take is the doc read on camera.
+   */
+  docOnly?: boolean;
+
+  /** How long to hold on the doc page when `docOnly` (defaults to 6000ms). */
+  docViewDurationMs?: number;
+
+  /**
+   * The demo route is expected to error as published (it doesn't compile, or Next shows a full-page
+   * error such as "Blocking Route"). The take does not stop on an HTTP 4xx/5xx and does not wait for
+   * the chat to render: it settles on whatever the route shows (the Next error overlay), then runs the
+   * page's action. Such a page is not ✅, so it is probed but never filmed.
+   */
+  demoMayError?: boolean;
+
+  /**
+   * localStorage entries set on every page of the take before the doc loads, e.g. the docs site's
+   * persisted tab choice (`{ "shell-docs.tab.frontend_framework": "angular" }`) so a page whose
+   * code sits behind a framework tab opens on that tab, as it would for a reader who picked it.
+   */
+  docStorage?: Record<string, string>;
+
+  /**
+   * Voice pages: a wav (path relative to `autorecorder/`) played as the browser's microphone, so
+   * the demo clicks the real mic button and speaks the prompt. Only this page's take gets a
+   * Chromium launched with fake-media flags and microphone permission; every other page keeps
+   * the shared browser and its launch flags unchanged.
+   */
+  fakeMicWav?: string;
+
   /** Per-page overrides of the recorder's fixed waits. See `RecorderTimeouts`. */
   timeouts?: Partial<RecorderTimeouts>;
 
@@ -57,6 +148,14 @@ export interface PageDefinition {
    * button-first flow).
    */
   demo?: DemoScript;
+
+  /**
+   * UI the page should show once the agent has answered. Checked when the reply
+   * finishes and again when the page action ends; one checkpoint `ui:<name>` each (ok / false, with
+   * the time it was first seen). `expectUiFor('interrupt')` etc. give templates
+   * (core/expect-ui.ts). Logging only: a miss is a failed checkpoint, the take still films.
+   */
+  expectUi?: ExpectUi[];
 }
 
 /** A place to rest the cursor: a selector (first visible match) or fixed coordinates. */
@@ -128,8 +227,12 @@ export function definePages(defs: PageDefinition[]): PageRecordConfig[] {
       ...def,
       order,
       docUrl: docUrlFor(def.docPath),
-      demoUrl: demoUrlFor(def.route),
-      filename: `${PROJECT.videoPrefix}-${String(order).padStart(2, '0')}-${def.videoName}`,
+      demoUrl: def.devServer
+        ? `${def.devServer.originUrl.replace(/\/$/, '')}${def.devServer.demoPath ?? '/'}`
+        : demoUrlFor(def.route),
+      filename: def.videoFile
+        ? `${PROJECT.videoPrefix}-${def.videoFile}`
+        : `${PROJECT.videoPrefix}-${String(order).padStart(2, '0')}-${def.videoName}`,
     };
   });
 }
@@ -138,7 +241,7 @@ export function definePages(defs: PageDefinition[]): PageRecordConfig[] {
  * How a page handler reports what it saw, so the summary sees it too.
  *
  * Before this, a handler that noticed "the weather card never rendered" could
- * only `console.warn` it. The run still printed `[PASS]` with no asterisk, and
+ * only `console.log` it. The run still printed `[PASS]` with no asterisk, and
  * the results file carried nothing. `warn` puts the note on the result as `PASS*`;
  * `fail` marks the recording failed once the handler returns, so the clip is
  * still filmed to the end and still saved as evidence.
@@ -155,9 +258,10 @@ export interface ActionContext {
 /**
  * Every fixed wait in the recorder, in one place.
  *
- * These used to be literals scattered through `core/`. Defaults live in
- * `core/timeouts.ts`; a project sets `PROJECT.timeouts` and a page sets
- * `timeouts` to override.
+ * These used to be literals scattered through `core/`, and the yarn demo
+ * failed on exactly one of them: a cold turbopack compile overran the 45s
+ * demo navigation budget. Defaults live in `core/timeouts.ts`; a project sets
+ * `PROJECT.timeouts` and a page sets `timeouts` to override.
  */
 export interface RecorderTimeouts {
   /** Loading the external doc page. */
@@ -170,6 +274,11 @@ export interface RecorderTimeouts {
   replyStartMs: number;
   /** A reply finishing once it has started. */
   replyStreamMs: number;
+  /**
+   * After the agent run has ended (run-watch.ts), how long the screen may stay unchanged before
+   * the reply wait gives up instead of sitting out replyStartMs / replyStreamMs. Default 8000.
+   */
+  runQuietMs?: number;
 }
 
 export type PageActionHandler = (
